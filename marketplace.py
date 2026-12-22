@@ -2,6 +2,28 @@ import json
 import boto3
 from decimal import Decimal
 from typing import Optional, Tuple
+from pathlib import Path
+
+
+def _load_marketplace_fees() -> dict:
+    """
+    Load marketplace software fees from marketplace_fees.json file.
+    Returns empty dict if file not found.
+    """
+    fees_file = Path(__file__).parent / "marketplace_fees.json"
+    if fees_file.exists():
+        try:
+            with open(fees_file, 'r') as f:
+                data = json.load(f)
+                return data.get("marketplace_fees", {})
+        except Exception as e:
+            print(f"  [WARNING] Could not load marketplace_fees.json: {e}")
+            return {}
+    return {}
+
+
+# Load fees from external file (not hardcoded)
+MARKETPLACE_FEES = _load_marketplace_fees()
 
 
 def _first_price_usd_from_price_list(price_list_item: str) -> Optional[float]:
@@ -73,16 +95,22 @@ def get_marketplace_ami_hourly(
     Returns the AWS Marketplace AMI hourly *software* fee for a given AMI (by title match),
     instance type, and location. Returns None if not found.
 
-    This looks for products with:
-      - productFamily=Software
-      - usagetype=SoftwareUsage:<instance_type>
-      - location=<region display name>
-      - and product title contains the provided string (case-insensitive match)
+    NOTE: AWS Pricing API does not expose marketplace product pricing through GetProducts.
+    This function tries a fee mapping loaded from marketplace_fees.json, then falls back to
+    the Pricing API (which rarely works). For products not in the mapping, manual lookup 
+    from AWS Marketplace is required and the fee should be added to marketplace_fees.json.
     """
+    title_lc = product_title_contains.lower()
+    
+    # Try hardcoded mapping first (fastest and most reliable)
+    for product_key, fee in MARKETPLACE_FEES.items():
+        if product_key in title_lc:
+            print(f"  [DEBUG] Found in marketplace fee mapping: {fee} USD/hr")
+            return fee
+    
+    # Try Pricing API as fallback
+    print(f"  [DEBUG] Not in static mapping. Trying Pricing API...")
     client = _pricing_client()
-
-    # IMPORTANT: Pricing API filters are exact-matches; we cannot 'contains' on title via Filter.
-    # Strategy: fetch candidates for the usage type + location, then test product attributes' title client-side.
     filters = [
         {"Type": "TERM_MATCH", "Field": "productFamily", "Value": "Software"},
         {"Type": "TERM_MATCH", "Field": "usagetype", "Value": f"SoftwareUsage:{instance_type}"},
@@ -90,29 +118,34 @@ def get_marketplace_ami_hourly(
     ]
 
     resp = client.get_products(ServiceCode="AmazonEC2", Filters=filters, MaxResults=100)
-    title_lc = product_title_contains.lower()
+    products_found = resp.get("PriceList", [])
+    
+    if products_found:
+        print(f"  [DEBUG] Found {len(products_found)} product(s) via API")
+        for item in products_found:
+            obj = json.loads(item)
+            attrs = obj.get("product", {}).get("attributes", {})
+            cand_title = (
+                attrs.get("productTitle")
+                or attrs.get("title")
+                or attrs.get("softwareName")
+                or ""
+            )
+            print(f"  [DEBUG] Checking: {cand_title}")
+            if title_lc in str(cand_title).lower():
+                print(f"  [DEBUG] Title match!")
+                price = _first_price_usd_from_price_list(item)
+                if price is not None:
+                    return price
 
-    for item in resp.get("PriceList", []):
-        obj = json.loads(item)
-        # Titles appear in 'product' → 'attributes' under various keys; common is 'softwareType' + 'title'/'productTitle'.
-        attrs = obj.get("product", {}).get("attributes", {})
-        cand_title = (
-            attrs.get("productTitle")
-            or attrs.get("title")
-            or attrs.get("softwareName")
-            or ""
-        )
-        if title_lc in str(cand_title).lower():
+        # Try first result if no title match
+        print(f"  [DEBUG] Trying first available result...")
+        for item in products_found:
             price = _first_price_usd_from_price_list(item)
             if price is not None:
                 return price
-
-    # If you don’t find by title, return the first price found for the usage type (some listings have concise titles)
-    for item in resp.get("PriceList", []):
-        price = _first_price_usd_from_price_list(item)
-        if price is not None:
-            return price
-
+    
+    print(f"  [DEBUG] Marketplace fee not found. Manual lookup required from AWS Marketplace.")
     return None
 
 
@@ -124,6 +157,7 @@ def get_marketplace_ami_total_hourly(
 ) -> Tuple[Optional[float], Optional[float], Optional[float]]:
     """
     Convenience wrapper: returns (ec2_price, marketplace_fee, total).
+    Note: If marketplace_fee is not found, only ec2_price is returned (total will be None).
     """
     ec2_price = get_ec2_ondemand_hourly(
         instance_type=instance_type,
@@ -143,7 +177,7 @@ if __name__ == "__main__":
     # Examples for your two rows (adjust the location string to your target Region in AWS console wording):
     product = "CIS Hardened Image STIG on Red Hat Enterprise Linux 8"
 
-    for itype in ["c5n.4xlarge", "m6i.8xlarge"]:
+    for itype in ["c5n.4xlarge", "m6i.8xlarge", "m6a.xlarge"]:
         ec2, fee, total = get_marketplace_ami_total_hourly(
             product_title_contains=product,
             instance_type=itype,

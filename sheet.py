@@ -9,13 +9,8 @@
 
 import boto3
 import json
-import sys
-from openpyxl import Workbook
 from openpyxl import load_workbook
-from openpyxl.comments import Comment
-from openpyxl.styles import Font
-from openpyxl.utils.cell import coordinate_from_string, column_index_from_string, get_column_letter
-from botocore.exceptions import ClientError
+from openpyxl.utils.cell import get_column_letter
 import re
 import marketplace
 
@@ -89,7 +84,10 @@ def current_price(ServiceCode, usagecode, regionCode, usagevalue, byol='Bring yo
     tenancy = "Shared"
     byol = False
     flag = ''
-    filters1 = [{}]
+    # Default filter - will be overridden by specific conditions or used as fallback
+    filters1 = [
+        {'Type': 'TERM_MATCH', 'Field': 'usagetype', 'Value': usagevalue},
+    ]
 
     if find_whole_word(["BoxUsage"], usagecode):
         filters1 = [
@@ -190,7 +188,7 @@ def current_price(ServiceCode, usagecode, regionCode, usagevalue, byol='Bring yo
             #{'Type': 'TERM_MATCH', 'Field': 'regionCode', 'Value': regionCode},
             #{'Type': 'TERM_MATCH', 'Field': 'operation', 'Value': 'Write'}
         ]
-    elif find_whole_word(["DataTransfer","In-Bytes","Out-Bytes"], usagevalue) and ServiceCode == "AWSDataTransfer":
+    elif find_whole_word(["DataTransfer","In-Bytes","Out-Bytes"], usagevalue) and ServiceCode in ("AWSDataTransfer", "AmazonStates", "AmazonVPC", "AmazonECR", "AWSEvents", "AmazonS3", "AWSQueueService", "AmazonSNS", "AmazonGlacier"):
         ServiceCode="AWSDataTransfer"
         # replace AZ with xAZ but do NOT change existing xAZ occurrences
         safe_usagevalue = re.sub(r'(?<!x)AZ', 'xAZ', usagevalue)
@@ -272,8 +270,9 @@ def current_price(ServiceCode, usagecode, regionCode, usagevalue, byol='Bring yo
         ]
     elif ServiceCode =='AWSQueueService':
         filters1 = [
+            # The usagetype prefix (USW1-, EU-, ...) already identifies the region; a regionCode filter
+            # of us-east-1 would contradict it and return nothing.
             {'Type': 'TERM_MATCH', 'Field': 'usagetype', 'Value': usagevalue.replace("FIFO", "Standard")},
-            {'Type': 'TERM_MATCH', 'Field': 'regionCode', 'Value': regionCode},
         ] 
     elif ServiceCode in['AWSSecurityHub','AWSecurityHub']:
         ServiceCode == 'AWSSecurityHub'
@@ -288,11 +287,25 @@ def current_price(ServiceCode, usagecode, regionCode, usagevalue, byol='Bring yo
             {'Type': 'TERM_MATCH', 'Field': 'regionCode', 'Value': regionCode},
         ]
     elif find_whole_word(["Hardened","SoftwareUsage"], usagevalue) or find_whole_word(["CIHardened","Hardened"], ServiceCode):
-            print(f'Amazon Marketplace service: {ServiceCode}')
-            ec2, fee, total = marketplace.get_marketplace_ami_total_hourly(product_title_contains=usagevalue, instance_type=usagevalue.split(':')[-1], location="US East (N. Virginia)")
-            if total is not None:
-                print(f'Price for {ServiceCode} {usagevalue} is EC2: {ec2}, Marketplace Fee: {fee}, Total: {total}')
-                return total
+        print(f'Amazon Marketplace service: {ServiceCode}')
+        # Extract instance type from usagevalue (e.g., "SoftwareUsage:c6i.2xlarge" -> "c6i.2xlarge")
+        instance_type = usagevalue.split(':')[-1] #if ':' in usagevalue else 'c5.large'
+        ec2, fee, total = marketplace.get_marketplace_ami_total_hourly(product_title_contains=ServiceCode, instance_type=instance_type, location="US East (N. Virginia)")
+        print(f'EC2 price: {ec2}, Marketplace fee: {fee}, Total: {total} for ServiceCode: {ServiceCode} with usagevalue: {usagevalue}')
+        if total is not None:
+            print(f'Price for {ServiceCode} {usagevalue} is EC2: {ec2}, Marketplace Fee: {fee}, Total: {total}')
+            return total
+        elif ec2 is not None:
+            # Marketplace fee not found, but EC2 price is available, add 0.02 as estimated fee
+            estimated_total = float(ec2) + 0.02
+            print(f'Marketplace fee not found for {ServiceCode}. Using EC2 price {ec2} + 0.02 estimated fee = {estimated_total}')
+            return estimated_total
+        else:
+            # Fallback filter if marketplace lookup fails
+            filters1 = [
+                {'Type': 'TERM_MATCH', 'Field': 'usagetype', 'Value': usagevalue},
+                {'Type': 'TERM_MATCH', 'Field': 'regionCode', 'Value': regionCode},
+            ]
     elif ServiceCode in ["AmazonEKS"]:
         
         # USE1-AmazonEKS-Hours:extendedSupport = USE1-AmazonEKS-Hours:extendedSupport + USE1-AmazonEKS-Hours:perCluster (.50+.10)
@@ -317,16 +330,42 @@ def current_price(ServiceCode, usagecode, regionCode, usagevalue, byol='Bring yo
         ]
 
     try:
-        print(filters1)
+        #print(filters1)
         if ServiceCode == "AmazonPinpoint":
             return(0.03)
         # Check for numeric ServiceCodes, which usually indicate a Marketplace product.
         
         elif ServiceCode.startswith(tuple(str(i) for i in range(10))) :
             print(f'Skipping Amazon Marketplace service: {ServiceCode}')
-            return('MarketplaceProduct')           
+            return('MarketplaceProduct')
+        # Check if ServiceCode contains spaces/special characters (indicates marketplace product name)
+        elif not all(c.isalnum() for c in ServiceCode):
+            print(f'Skipping marketplace product: {ServiceCode}')
+            return('MarketplaceProduct')
         elif ServiceCode in ["ComputeSavingsPlans","EC2InstanceSavingsPlans","MachineLearningSavingsPlans"]:
             return('SavingsPlans')
+        elif ServiceCode == 'AmazonEC2' and find_whole_word(["SpotUsage"], usagecode) and ':' in usagevalue:
+            # The Pricing API has no Spot prices; use EC2 spot price history (latest price per AZ, averaged).
+            instance_type = usagevalue.split(':')[-1]
+            try:
+                ec2_client = boto3.client('ec2', region_name=regionCode if regionCode else region_name)
+                history = ec2_client.describe_spot_price_history(
+                    InstanceTypes=[instance_type],
+                    ProductDescriptions=['Linux/UNIX'],
+                    MaxResults=100,
+                )['SpotPriceHistory']
+                latest = {}
+                for item in history:
+                    az = item['AvailabilityZone']
+                    if az not in latest or item['Timestamp'] > latest[az]['Timestamp']:
+                        latest[az] = item
+                if latest:
+                    spot = sum(float(i['SpotPrice']) for i in latest.values()) / len(latest)
+                    print(f'Spot price for {instance_type} in {regionCode}: {spot}')
+                    return spot
+                print(f'No spot price history for {instance_type} in {regionCode}')
+            except Exception as e:
+                print(f'Error fetching spot price for {instance_type}: {e}')
         pricing_client = boto3.client('pricing', region_name=region_name)
         response = pricing_client.get_products(ServiceCode=ServiceCode, Filters=filters1)
         found_price = None
@@ -347,24 +386,28 @@ def current_price(ServiceCode, usagecode, regionCode, usagevalue, byol='Bring yo
                             found_price = float(found_price) + 0.005  # Add 0.5 cents to account for Marketplace fee
                             print(f'Note: {ServiceCode} {usagevalue} is a Marketplace product. The price {found_price} has .005 Cents added to account for the Marketplace fee.')
                         return found_price
-        if not found_price and ServiceCode == 'AmazonEC2':
-            print(f'Price not found for {ServiceCode} {usagevalue}. Retrying with generic BoxUsage.')
+        if not found_price:
+            # Try again with region set to 'us-east-1' as a fallback
+            print(f"Price not found for {ServiceCode} {usagevalue} in {regionCode}. Retrying with region: us-east-1.")
+            fallback_filters = []
+            region_found = False
+            for f in filters1:
+                if f.get('Field') == 'regionCode':
+                    fallback_filters.append({'Type': 'TERM_MATCH', 'Field': 'regionCode', 'Value': 'us-east-1'})
+                    region_found = True
+                else:
+                    fallback_filters.append(f)
+            if not region_found:
+                fallback_filters.append({'Type': 'TERM_MATCH', 'Field': 'regionCode', 'Value': 'us-east-1'})
             try:
-                instance_type = usagevalue.split(':')[-1]
-                new_usage_type = f'BoxUsage:{instance_type}'
-                new_filters = [
-                    {'Type': 'TERM_MATCH', 'Field': 'usagetype', 'Value': new_usage_type},
-                    {'Type': 'TERM_MATCH', 'Field': 'operatingSystem', 'Value': 'Linux'},
-                    {'Type': 'TERM_MATCH', 'Field': 'regionCode', 'Value': 'us-east-1'}
-                ]
-                response = pricing_client.get_products(ServiceCode=ServiceCode, Filters=new_filters)
+                response = pricing_client.get_products(ServiceCode=ServiceCode, Filters=fallback_filters)
                 for price in response['PriceList']:
                     price = json.loads(price)
                     for on_demand in price['terms']['OnDemand'].values():
                         for price_dimensions in on_demand['priceDimensions'].values():
                             return price_dimensions['pricePerUnit']['USD']
             except Exception as e:
-                print(f"Error during EC2 BoxUsage retry: {e}")
+                print(f"Error during us-east-1 fallback: {e}")
         # If no price is found, and it's a gov region, try searching in other US regions.
         if not found_price and regionCode.startswith("us-gov"):
             us_regions_to_check = ['us-east-1', 'us-east-2', 'us-west-1', 'us-west-2']
