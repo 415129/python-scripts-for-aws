@@ -3,6 +3,14 @@
         "/^python -m py_compile \"C:\\\\Users\\\\415129\\\\OneDrive - MAXIMUS\\\\Documents\\\\GitHub\\\\python-scripts-for-aws\\\\sheet\\.py\"; \\$LASTEXITCODE$/": {
             "approve": true,
             "matchCommandLine": true
+        },
+        "/^python -c \"import openpyxl,glob,collections,os,json; fs=glob\\.glob\\('\\*\\.xlsx'\\); print\\('FILES',len\\(fs\\)\\);\nfor f in fs:\n try:\n  wb=openpyxl\\.load_workbook\\(f,read_only=True,data_only=True\\); ws=wb\\.active; heads=\\[c\\.value for c in next\\(ws\\.iter_rows\\(min_row=1,max_row=1\\)\\)\\]; pi=heads\\.index\\('Line Item Product Code'\\) if 'Line Item Product Code' in heads else None; ui=heads\\.index\\('Line Item Usage Type'\\) if 'Line Item Usage Type' in heads else None; ri=heads\\.index\\('Product Region'\\) if 'Product Region' in heads else None; vals=list\\(ws\\.iter_rows\\(min_row=2,values_only=True\\)\\); sv=sorted\\(set\\(str\\(r\\[pi\\]\\) for r in vals if pi is not None and r\\[pi\\] is not None\\)\\); print\\(os\\.path\\.basename\\(f\\), 'rows',len\\(vals\\),'services',len\\(sv\\),'nonblank-fields',sum\\(1 for r in vals if pi is not None and ui is not None and ri is not None and r\\[pi\\] and r\\[ui\\] and r\\[ri\\]\\),'products',sv\\[:40\\]\\)\n except Exception as e: print\\(f,'ERR',e\\)\"$/": {
+            "approve": true,
+            "matchCommandLine": true
+        },
+        "/^python -c \"import openpyxl,glob; seen=set\\(\\);\nfor f in glob\\.glob\\('\\*\\.xlsx'\\):\n try:\n  ws=openpyxl\\.load_workbook\\(f,read_only=True,data_only=True\\)\\.active; h=\\[c\\.value for c in next\\(ws\\.iter_rows\\(min_row=1,max_row=1\\)\\)\\]; p=h\\.index\\('Line Item Product Code'\\);u=h\\.index\\('Line Item Usage Type'\\);r=h\\.index\\('Product Region'\\);\n  for x in ws\\.iter_rows\\(min_row=2,values_only=True\\):\n   if len\\(x\\)>max\\(p,u,r\\) and x\\[p\\]=='AmazonEC2' and x\\[u\\] and 'SpotUsage:' in str\\(x\\[u\\]\\):\n    q=\\(str\\(x\\[u\\]\\),str\\(x\\[r\\]\\)\\);\n    if q not in seen: print\\(q\\);seen\\.add\\(q\\)\n except: pass\n\"$/": {
+            "approve": true,
+            "matchCommandLine": true
         }
     }
 }

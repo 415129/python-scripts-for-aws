@@ -72,12 +72,40 @@ def find_whole_word(word, string):
         if match is not None:
             return True
 
+def get_ec2_spot_price(instance_type, region_code):
+    """Return the lowest current EC2 Spot price across availability zones."""
+    history = boto3.client('ec2', region_name=region_code).describe_spot_price_history(
+        InstanceTypes=[instance_type],
+        ProductDescriptions=['Linux/UNIX'],
+        MaxResults=1000,
+    )['SpotPriceHistory']
+    latest_by_az = {}
+    for item in history:
+        availability_zone = item['AvailabilityZone']
+        current = latest_by_az.get(availability_zone)
+        if current is None or item['Timestamp'] > current['Timestamp']:
+            latest_by_az[availability_zone] = item
+    if not latest_by_az:
+        return None
+    return min(float(item['SpotPrice']) for item in latest_by_az.values())
+
+
 def current_price(ServiceCode, usagecode, regionCode, usagevalue, byol='Bring your own license'):
     """
     Main function to determine the current unit price for a given AWS usage line.
     Builds filters, queries AWS Pricing API, and handles special cases.
     Returns the unit price or a marker string.
     """
+    service_aliases = {
+        'AWLambda': 'AWSLambda',
+        'AWPayment Cryptography': 'PaymentCryptography',
+        'AWSSecretManager': 'AWSSecretsManager',
+        'AWSStepFunctions': 'AmazonStates',
+        'AWsBackup': 'AWSBackup',
+        'AWSecurityHub': 'AWSSecurityHub',
+        'AmazonElasticCache': 'AmazonElastiCache',
+    }
+    ServiceCode = service_aliases.get(ServiceCode, ServiceCode)
     region_name = 'us-east-1'
     preinstalled_software = 'NA'
     os = 'Linux'
@@ -188,8 +216,11 @@ def current_price(ServiceCode, usagecode, regionCode, usagevalue, byol='Bring yo
             #{'Type': 'TERM_MATCH', 'Field': 'regionCode', 'Value': regionCode},
             #{'Type': 'TERM_MATCH', 'Field': 'operation', 'Value': 'Write'}
         ]
-    elif find_whole_word(["DataTransfer","In-Bytes","Out-Bytes"], usagevalue) and ServiceCode in ("AWSDataTransfer", "AmazonStates", "AmazonVPC", "AmazonECR", "AWSEvents", "AmazonS3", "AWSQueueService", "AmazonSNS", "AmazonGlacier"):
-        ServiceCode="AWSDataTransfer"
+    elif (find_whole_word(["DataTransfer","In-Bytes","Out-Bytes"], usagevalue)
+          and ServiceCode not in ("AmazonCloudFront", "AWSShield")):
+        # Most data-transfer usage is attributed to the originating service in
+        # CUR but priced through the shared AWSDataTransfer product.
+        ServiceCode = "AWSDataTransfer"
         # replace AZ with xAZ but do NOT change existing xAZ occurrences
         safe_usagevalue = re.sub(r'(?<!x)AZ', 'xAZ', usagevalue)
         filters1 = [
@@ -344,23 +375,16 @@ def current_price(ServiceCode, usagecode, regionCode, usagevalue, byol='Bring yo
             return('MarketplaceProduct')
         elif ServiceCode in ["ComputeSavingsPlans","EC2InstanceSavingsPlans","MachineLearningSavingsPlans"]:
             return('SavingsPlans')
-        elif ServiceCode == 'AmazonEC2' and find_whole_word(["SpotUsage"], usagecode) and ':' in usagevalue:
-            # The Pricing API has no Spot prices; use EC2 spot price history (latest price per AZ, averaged).
-            instance_type = usagevalue.split(':')[-1]
+        elif ServiceCode == 'AmazonEC2' and find_whole_word(["SpotUsage"], usagecode):
+            # EC2 Spot prices are not available from the AWS Pricing API.
+            match = re.search(r'SpotUsage:([^\s]+)$', usagevalue, re.IGNORECASE)
+            if not match:
+                print(f'Cannot extract instance type from EC2 Spot usage: {usagevalue}')
+                return None
+            instance_type = match.group(1)
             try:
-                ec2_client = boto3.client('ec2', region_name=regionCode if regionCode else region_name)
-                history = ec2_client.describe_spot_price_history(
-                    InstanceTypes=[instance_type],
-                    ProductDescriptions=['Linux/UNIX'],
-                    MaxResults=100,
-                )['SpotPriceHistory']
-                latest = {}
-                for item in history:
-                    az = item['AvailabilityZone']
-                    if az not in latest or item['Timestamp'] > latest[az]['Timestamp']:
-                        latest[az] = item
-                if latest:
-                    spot = sum(float(i['SpotPrice']) for i in latest.values()) / len(latest)
+                spot = get_ec2_spot_price(instance_type, regionCode or region_name)
+                if spot is not None:
                     print(f'Spot price for {instance_type} in {regionCode}: {spot}')
                     return spot
                 print(f'No spot price history for {instance_type} in {regionCode}')
