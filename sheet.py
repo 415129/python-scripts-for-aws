@@ -10,7 +10,6 @@
 import boto3
 import json
 from openpyxl import load_workbook
-from openpyxl.utils.cell import get_column_letter
 import re
 import marketplace
 
@@ -73,7 +72,7 @@ def find_whole_word(word, string):
             return True
 
 def get_ec2_spot_price(instance_type, region_code):
-    """Return the lowest current EC2 Spot price across availability zones."""
+    """Return the highest current EC2 Spot price across availability zones."""
     history = boto3.client('ec2', region_name=region_code).describe_spot_price_history(
         InstanceTypes=[instance_type],
         ProductDescriptions=['Linux/UNIX'],
@@ -87,7 +86,42 @@ def get_ec2_spot_price(instance_type, region_code):
             latest_by_az[availability_zone] = item
     if not latest_by_az:
         return None
-    return min(float(item['SpotPrice']) for item in latest_by_az.values())
+    return max(float(item['SpotPrice']) for item in latest_by_az.values())
+
+
+def get_description_price(description):
+    """Extract a per-usage-unit price from a Flexera billing description."""
+    if not isinstance(description, str):
+        return None
+    match = re.search(r'\$\s*([\d,]+(?:\.\d+)?)', description, re.IGNORECASE)
+    if not match:
+        return None
+
+    price = float(match.group(1).replace(',', ''))
+    after_price = description[match.end():]
+    per_match = re.search(r'\bper\s+([\d,]+)\b', after_price, re.IGNORECASE)
+    if per_match:
+        quantity = float(per_match.group(1).replace(',', ''))
+        if quantity:
+            price /= quantity
+    elif re.search(r'\bper\s+thousand\b', after_price, re.IGNORECASE):
+        price /= 1_000
+    elif re.search(r'\bper\s+million\b', after_price, re.IGNORECASE):
+        price /= 1_000_000
+    return price
+
+
+def max_price_from_products(products):
+    """Return the highest USD on-demand price from Pricing API products."""
+    prices = []
+    for product_json in products:
+        product = json.loads(product_json)
+        for term in product.get('terms', {}).get('OnDemand', {}).values():
+            for dimension in term.get('priceDimensions', {}).values():
+                amount = dimension.get('pricePerUnit', {}).get('USD')
+                if amount is not None:
+                    prices.append(float(amount))
+    return max(prices) if prices else None
 
 
 def current_price(ServiceCode, usagecode, regionCode, usagevalue, byol='Bring your own license'):
@@ -393,23 +427,20 @@ def current_price(ServiceCode, usagecode, regionCode, usagevalue, byol='Bring yo
         pricing_client = boto3.client('pricing', region_name=region_name)
         response = pricing_client.get_products(ServiceCode=ServiceCode, Filters=filters1)
         found_price = None
-        for price in response['PriceList']:
-            price = json.loads(price)
-            for on_demand in price['terms']['OnDemand'].values():
-                for price_dimensions in on_demand['priceDimensions'].values():
-                    if find_whole_word(["SpotUsage"], usagecode) and ServiceCode == 'AmazonECS':
-                        print(f'Found SpotUsage for {ServiceCode} {usagecode}')
-                        found_price = ((float(price_dimensions['pricePerUnit']['USD']) / 100) * 30)
-                    elif find_whole_word(["HeavyUsage"], usagecode) and ServiceCode == 'AmazonRDS':
-                        found_price = rdsheavyusuage(ServiceCode, filters1, region_name)
-                    else:
-                        found_price = price_dimensions['pricePerUnit']['USD']
-                    if found_price is not None:
-                        #print(f'Found price for {ServiceCode} {usagevalue} in {regionCode} is {found_price}')
-                        if flag == 'Marketplace':
-                            found_price = float(found_price) + 0.005  # Add 0.5 cents to account for Marketplace fee
-                            print(f'Note: {ServiceCode} {usagevalue} is a Marketplace product. The price {found_price} has .005 Cents added to account for the Marketplace fee.')
-                        return found_price
+        if find_whole_word(["HeavyUsage"], usagecode) and ServiceCode == 'AmazonRDS':
+            found_price = rdsheavyusuage(ServiceCode, filters1, region_name)
+        elif find_whole_word(["SpotUsage"], usagecode) and ServiceCode == 'AmazonECS':
+            api_price = max_price_from_products(response['PriceList'])
+            if api_price is not None:
+                print(f'Found SpotUsage for {ServiceCode} {usagecode}')
+                found_price = (api_price / 100) * 30
+        else:
+            found_price = max_price_from_products(response['PriceList'])
+        if found_price is not None:
+            if flag == 'Marketplace':
+                found_price = float(found_price) + 0.005
+                print(f'Note: {ServiceCode} {usagevalue} is a Marketplace product. The price {found_price} has .005 Cents added to account for the Marketplace fee.')
+            return found_price
         if not found_price:
             # Try again with region set to 'us-east-1' as a fallback
             print(f"Price not found for {ServiceCode} {usagevalue} in {regionCode}. Retrying with region: us-east-1.")
@@ -425,11 +456,9 @@ def current_price(ServiceCode, usagecode, regionCode, usagevalue, byol='Bring yo
                 fallback_filters.append({'Type': 'TERM_MATCH', 'Field': 'regionCode', 'Value': 'us-east-1'})
             try:
                 response = pricing_client.get_products(ServiceCode=ServiceCode, Filters=fallback_filters)
-                for price in response['PriceList']:
-                    price = json.loads(price)
-                    for on_demand in price['terms']['OnDemand'].values():
-                        for price_dimensions in on_demand['priceDimensions'].values():
-                            return price_dimensions['pricePerUnit']['USD']
+                fallback_price = max_price_from_products(response['PriceList'])
+                if fallback_price is not None:
+                    return fallback_price
             except Exception as e:
                 print(f"Error during us-east-1 fallback: {e}")
         # If no price is found, and it's a gov region, try searching in other US regions.
@@ -458,11 +487,9 @@ def current_price(ServiceCode, usagecode, regionCode, usagevalue, byol='Bring yo
                 filters_with_new_region = new_filters + [region_filter] # This creates a copy
                 #print(filters_with_new_region)
                 response = pricing_client.get_products(ServiceCode=ServiceCode, Filters=filters_with_new_region)
-                for price in response['PriceList']:
-                    price = json.loads(price)
-                    for on_demand in price['terms']['OnDemand'].values():
-                        for price_dimensions in on_demand['priceDimensions'].values():
-                            return price_dimensions['pricePerUnit']['USD']
+                region_price = max_price_from_products(response['PriceList'])
+                if region_price is not None:
+                    return region_price
         if not found_price:
             print(f'Found price for {ServiceCode} {usagevalue} in {regionCode} is {found_price}')
             print(filters1)
@@ -480,49 +507,52 @@ if __name__ == "__main__":
     ws = wb.active
 
     max_row = ws.max_row
-    max_col = ws.max_column
-    unit_price_col_idx = max_col + 1
-    ws.insert_cols(unit_price_col_idx)
-    ws.cell(row=1, column=unit_price_col_idx).value = "UnitPrice"
+    headers = {cell.value: cell.column for cell in ws[1] if cell.value is not None}
+    unit_price_col_idx = headers.get('UnitPrice')
+    if unit_price_col_idx is None:
+        unit_price_col_idx = ws.max_column + 1
+        ws.cell(row=1, column=unit_price_col_idx).value = "UnitPrice"
+        headers['UnitPrice'] = unit_price_col_idx
+    else:
+        unit_price_col_idx = int(unit_price_col_idx)
+
+    required_headers = ['Line Item Product Code', 'Line Item Usage Type', 'Product Region']
+    missing_headers = [header for header in required_headers if header not in headers]
+    if missing_headers:
+        raise ValueError(f"Missing required Excel columns: {', '.join(missing_headers)}")
+
+    description_col_idx = headers.get('Description')
     wb.save(filename)
 
-    for row_cells in ws.iter_rows(min_row=2, max_row=max_row):
+    for row_number in range(2, max_row + 1):
         try:
-            counter = 0
-            ServiceCode = None
-            usagevalue = None
-            usagecode = None
-            regionCode = None
-            
-            for i, cell in enumerate(row_cells):
-                counter += 1 # This will now be off by one for columns after the insertion, but it's only used for reading headers.
-                colname = ws[get_column_letter(counter) + str(1)]
-                if colname.value == 'Line Item Product Code':
-                    ServiceCode = cell.value
-                if colname.value == 'Line Item Usage Type':
-                    t1 = cell.value
-                    if t1 is not None:
-                        usagevalue = t1
-                        usagecode = t1.split(':')[0]
-                if colname.value == 'Product Region':
-                    regionCode = cell.value
-            
-            # Skip row if required fields are empty
-            if ServiceCode is None or usagevalue is None or regionCode is None:
-                print(f'Skipping row {row_cells[0].row} - Missing required fields')
+            ServiceCode = ws.cell(row=row_number, column=headers['Line Item Product Code']).value
+            usagevalue = ws.cell(row=row_number, column=headers['Line Item Usage Type']).value
+            regionCode = ws.cell(row=row_number, column=headers['Product Region']).value
+            description = (ws.cell(row=row_number, column=description_col_idx).value
+                           if description_col_idx is not None else None)
+
+            if (ServiceCode is None or usagevalue is None or regionCode is None
+                    or not str(regionCode).strip()):
+                print(f'Skipping row {row_number} - Missing required fields')
                 continue
-                
-            print(f'Fetching price for Service {ServiceCode} with Usage Type {usagevalue} in Region {regionCode}')
-            unitprice = current_price(ServiceCode, usagecode, regionCode, usagevalue)
-            # Convert to float if numeric, otherwise keep as string
+
+            description_price = get_description_price(description)
+            if description_price is not None:
+                unitprice = description_price
+                print(f'Using description price for {ServiceCode} {usagevalue}: {unitprice}')
+            else:
+                usagecode = str(usagevalue).split(':')[0]
+                print(f'Fetching price for Service {ServiceCode} with Usage Type {usagevalue} in Region {regionCode}')
+                unitprice = current_price(str(ServiceCode), usagecode, str(regionCode), str(usagevalue))
+
             try:
                 unitprice = float(unitprice)
             except (ValueError, TypeError):
                 pass
-            ws.cell(row=row_cells[0].row, column=unit_price_col_idx).value = unitprice
-            #wb.save(filename)
-            if unitprice:
+            ws.cell(row=row_number, column=unit_price_col_idx).value = unitprice
+            if unitprice is not None:
                 print(f'Unit Price for Service {ServiceCode} {usagevalue} is {unitprice}')
         except Exception as e:
-            print(f'Error processing row {row_cells[0].row}: {str(e)}')
+            print(f'Error processing row {row_number}: {str(e)}')
     wb.save(filename)
